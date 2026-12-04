@@ -1,26 +1,62 @@
+-- log.lua — журнал изменений EP (версия 2).
 --
--- GetNumRecords(): Returns the number of log records.
+-- Что изменилось по сравнению со старым журналом:
+--   * Запись — таблица с именованными полями (а не позиционный массив) и
+--     уникальным id. Есть явный тип события: одиночное начисление/списание,
+--     массовое начисление, затухание, сброс, отмена, повтор.
+--   * Массовое начисление за босса и затухание — ОДНА запись со списком
+--     получателей, а не по записи на каждого игрока (раньше 25 игроков на
+--     каждого босса = 25 записей и 25 сообщений в гильдию).
+--   * В записи хранится мейн получателя на момент события. Поиск по нику
+--     дополнительно ходит по текущим связкам мейн–твинк: запрос по мейну
+--     находит записи его твинков и наоборот.
+--   * Журнал только дописывается: отмена — это отдельная запись со ссылкой
+--     на исходную (ref), а не удаление. Поэтому отмена доходит до остальных
+--     офицеров при синхронизации. Повтор (redo) выводится из самого журнала,
+--     отдельно его хранить не нужно.
+--   * Фильтр списка не пишется в SavedVariables (раньше копия отфильтрованных
+--     записей лежала в EPGP_DB и раздувала файл).
+--   * Синхронизация: дедупликация по id (а не по строке целиком), записи
+--     вставляются в хронологическом порядке, входящие данные проверяются и
+--     пересобираются из белого списка полей.
 --
--- GetLogRecord(i): Returns the ith log record starting 0.
+-- Публичный API (его использует ui.lua):
 --
--- ExportLog(): Returns a string with the data of the exported log for
--- import into the web application.
+-- GetNumRecords(): сколько записей в текущем (отфильтрованном) списке.
 --
--- UndoLastAction(): Removes the last entry from the log and undoes
--- its action. The undone action is not logged.
+-- GetLogRecord(i): строка для показа в окне; i от 0, 0 — самая новая.
 --
--- This module also fires the following messages.
+-- SetFilter(text): фильтр по нику/причине/боссу. Слова через пробел, должны
+--   найтись все. Регистр не важен (кириллица тоже), спецсимволы не нужны.
 --
--- LogChanged(n): Fired when the log is changed. n is the new size of
--- the log.
+-- CanUndo()/UndoLastAction(), CanRedo()/RedoLastUndo()
 --
+-- TrimToOneMonth(), Export(), Import(json), Snapshot()
+--
+-- Сообщение LogChanged(n): список изменился (n — всего записей).
+--
+-- Формат записи (поля, которых нет у типа, не хранятся):
+--   id      строка "время-автор-номер", уникальна
+--   t       время (unix)
+--   by      кто сделал (ник офицера)
+--   k       тип: "ep" | "gp" | "mass" | "decay" | "reset" | "bank" | "undo" | "redo"
+--   name    кому (как передал вызывающий; может быть твинк)      [ep, gp]
+--   main    мейн, если name — твинк                              [ep, gp]
+--   amount  изменение EP (у mass — сумма каждому, если одинаковая)
+--   after   EP после изменения                                   [ep]
+--   reason  причина (имя предмета / босса / текст)
+--   item    itemID предмета, если его передал EPBA               [ep]
+--   boss    имя босса, если его передал EPBA                     [ep]
+--   list    получатели: {n=ник, m=мейн или nil, a=изменение, e=EP после}  [mass, decay, reset]
+--   ref     id записи, к которой относится                       [undo, redo]
 
-local mod = EPGP:NewModule("log", "AceComm-3.0")
+local mod = EPGP:NewModule("log", "AceComm-3.0", "AceTimer-3.0")
 
 local L = LibStub:GetLibrary("AceLocale-3.0"):GetLocale("EPGP")
 local GS = LibStub("LibGuildStorage-1.0")
 local JSON = LibStub("LibJSON-1.0")
-local deformat = AceLibrary("Deformat-2.0")
+local Serializer = LibStub("AceSerializer-3.0")
+local T = EPGP_Text
 
 local CallbackHandler = LibStub("CallbackHandler-1.0")
 if not mod.callbacks then
@@ -28,158 +64,568 @@ if not mod.callbacks then
 end
 local callbacks = mod.callbacks
 
-local timestamp_t = {}
-local function GetTimestamp(diff)
-  return time()
-end
-local function CheckFilter(log, str)
-  return string.find(string.lower(log[3]), string.lower(str))
-end
-local LOG_FORMAT = "LOG:%d\31%s\31%s\31%s\31%d\31%s\31%s"
-local function log(...)
-  -- print("EPGP_SYNC", ...)
-end
-EPGP_exists_logs = {}
-local function AppendToLog(kind, event_type, name, reason, amount, mass, undo)
-  -- print(event_type)
+-- ============================================================
+-- Константы
+-- ============================================================
+local PREFIX = "EPGPJ"                 -- префикс сообщений журнала (старый "EPGP" не трогаем)
+local MAX_ENTRIES = 3000               -- больше — самые старые записи отбрасываются при загрузке
+local MAX_LIST = 300                   -- максимум получателей в одной записи
+local MAX_MSG = 30000                  -- больше входящее сообщение не разбираем
+local SYNC_DELAY = 20                  -- через сколько секунд после входа просим недостающее
+local SYNC_OVERLAP = 2 * 24 * 3600     -- перекрытие окна синхронизации: закрывает «дыры»
+local SYNC_FIRST = 14 * 24 * 3600      -- если журнал пуст — просим данные за 2 недели
+local SYNC_MAX = 500                   -- максимум записей в одном ответе
+local TRIM_AGE = 30 * 24 * 3600
 
-  if not undo then
-    -- Clear the redo table
-    for k,_ in ipairs(mod.db.profile.redo) do
-      mod.db.profile.redo[k] = nil
-    end
-	local curEP = EPGP:GetEPGP(name)
-    -- print(curEP,58)
-    curEP = curEP + amount
-    -- local logChange = 0
-    -- if event_type == "GPAward" then
-    --   logChange = curGP+amount
-    -- else
-    --   logChange = curEP+amount
-    -- end
-    -- print(curEP, curGP,logChange)
-    local entry = {GetTimestamp(), kind, name, reason, amount, curEP, UnitName("player")}
-    table.insert(mod.db.profile.log, entry)
-    EPGP_exists_logs[string.format(LOG_FORMAT, unpack(entry))] = true
-    if CheckFilter(entry, mod.db.profile.filter) then
-      table.insert(mod.db.profile.filtred_logs, entry)
-    end
-    mod:SendCommMessage("EPGP", string.format(LOG_FORMAT, unpack(entry)),"GUILD", nil, "BULK")
-    callbacks:Fire("LogChanged", #mod.db.profile.log)
+local KINDS = {ep = true, gp = true, mass = true, decay = true, reset = true,
+               bank = true, undo = true, redo = true}
+
+local KIND_LABEL = {
+  ep = "ЕП", gp = "GP", mass = "рейд массовое начисление",
+  decay = "затухание", reset = "сброс", bank = "банк распыление",
+  undo = "отмена", redo = "повтор",
+}
+
+mod.dbDefaults = {
+  profile = {
+    enabled = true,
+    entries = {},   -- записи журнала, по возрастанию (t, id)
+    seq = 0,        -- счётчик для id записей этого клиента
+  }
+}
+
+-- ============================================================
+-- Состояние в памяти (в SavedVariables не пишется)
+-- ============================================================
+local entries = {}          -- ссылка на mod.db.profile.entries
+local byId = {}             -- id -> запись
+local undoOf = {}           -- id исходной записи -> список id записей-отмен
+local redoOf = {}           -- id записи-отмены -> true, если её «повторили»
+local view = {}             -- записи для показа: новые первыми
+local viewDirty = true
+local filterTokens, filterKey = nil, ""
+local filterTimer, notifyTimer
+local baseHayCache = setmetatable({}, {__mode = "k"})
+local pendingReply = {}     -- ник запросившего -> таймер ответа
+local batches = {}          -- накопление массовых начислений до записи в журнал
+local batchTimer
+
+local ME = UnitName("player")
+
+-- ============================================================
+-- Служебные функции
+-- ============================================================
+
+-- Текст из чужих данных безопасно выводить в окно: «|» превращаем в «||»,
+-- иначе в записи можно спрятать цветовые коды и ссылки. Исключение — ровно
+-- одна ссылка на предмет (так выглядела причина у старых начислений GP).
+local function SafeText(s)
+  if type(s) ~= "string" then return "" end
+  if string.find(s, "^|c%x%x%x%x%x%x%x%x|Hitem:[%d:%-]+|h%[[^%]|]+%]|h|r$") then
+    return s
+  end
+  return (string.gsub(s, "|", "||"))
+end
+
+local function StripColors(s)
+  s = string.gsub(s, "|c%x%x%x%x%x%x%x%x", "")
+  s = string.gsub(s, "|r", "")
+  return s
+end
+
+local function Before(a, b)
+  if a.t ~= b.t then return a.t < b.t end
+  return a.id < b.id
+end
+
+local function IndexEntry(e)
+  byId[e.id] = e
+  if e.k == "undo" then
+    local l = undoOf[e.ref]
+    if not l then l = {}; undoOf[e.ref] = l end
+    l[#l + 1] = e.id
+  elseif e.k == "redo" then
+    redoOf[e.ref] = true
   end
 end
 
-function mod:LogSync(prefix, msg, distribution, sender)
-  if prefix == "EPGP" and sender ~= UnitName("player") then
-    local timestamp, kind, name, reason, amount, diff, who = deformat(msg, LOG_FORMAT)
-    -- print(diff)
-    if timestamp then
-      local entry = {tonumber(timestamp), kind, name, reason, tonumber(amount), diff or 0, who}
-      table.insert(mod.db.profile.log, entry)
-      if CheckFilter(entry, mod.db.profile.filter) then
-        table.insert(mod.db.profile.filtred_logs, entry)
-      end
-      EPGP_exists_logs[string.format(LOG_FORMAT, unpack(entry))] = true
-      callbacks:Fire("LogChanged", #self.db.profile.log)
-    end
-  end
+local function RebuildIndex()
+  wipe(byId); wipe(undoOf); wipe(redoOf)
+  for _, e in ipairs(entries) do IndexEntry(e) end
+  viewDirty = true
 end
 
-local function LogRecordToString(record)
-  local timestamp, kind, name, reason, amount, diff, who = unpack(record)
-  -- print(unpack(record))
-  diff = diff or "0"
-  who = who or "Unknown"
-  if kind == "EP" then
-    return string.format("%s: %+d EP (%s) для %s стало %s начисление от %s", date("%Y-%m-%d %H:%M", timestamp), amount, reason,name, diff, who)
-  elseif kind == "GP" then
-    return string.format("%s: %+d GP (%s) для %s стало %s начисление от %s", date("%Y-%m-%d %H:%M", timestamp), amount, reason,name, diff, who)
-  elseif kind == "BI" then
-    return string.format("%s: %s для %s", date("%Y-%m-%d %H:%M", timestamp), reason, name)
+-- Вставка с сохранением порядка. false — запись с таким id уже есть.
+local function Insert(e)
+  if byId[e.id] then return false end
+  local n = #entries
+  if n == 0 or not Before(e, entries[n]) then
+    entries[n + 1] = e
   else
-    assert(false, "Unknown record in the log")
+    local lo, hi = 1, n + 1
+    while lo < hi do
+      local mid = math.floor((lo + hi) / 2)
+      if Before(entries[mid], e) then lo = mid + 1 else hi = mid end
+    end
+    table.insert(entries, lo, e)
+  end
+  IndexEntry(e)
+  viewDirty = true
+  return true
+end
+
+local function Notify()
+  viewDirty = true
+  callbacks:Fire("LogChanged", #entries)
+end
+
+-- При пачке записей (синхронизация) перерисовываем окно один раз.
+local function NotifyLater()
+  viewDirty = true
+  if not notifyTimer then
+    notifyTimer = mod:ScheduleTimer(function()
+      notifyTimer = nil
+      Notify()
+    end, 0.3)
   end
 end
-function mod:SetFilter(search)
-  self.db.profile.filter = search
-  table.wipe(self.db.profile.filtred_logs)
-  for _, log in pairs(self.db.profile.log) do
-      if CheckFilter(log, search) then
-          table.insert(self.db.profile.filtred_logs, log)
-      end
-  end
 
-  callbacks:Fire("LogChanged", #self.db.profile.filtred_logs)
+local function IsUndone(id)
+  local l = undoOf[id]
+  if l then
+    for _, uid in ipairs(l) do
+      if not redoOf[uid] then return true end
+    end
+  end
+  return false
+end
+
+-- Исходная запись, к которой относится отмена/повтор (для самой записи — она сама).
+local function Source(e)
+  if e.k == "undo" then
+    return byId[e.ref] or e
+  elseif e.k == "redo" then
+    local u = byId[e.ref]
+    return (u and byId[u.ref]) or e
+  end
+  return e
+end
+
+-- ============================================================
+-- Проверка входящих записей (из гильдейского канала и из ответов на запрос)
+-- ============================================================
+-- Обрезка строки до max байт, не разрезая UTF-8 символ посередине.
+local function CutUtf8(s, max)
+  if #s <= max then return s end
+  local cut = max
+  while cut > 0 do
+    local b = string.byte(s, cut + 1)
+    if b and b >= 128 and b < 192 then cut = cut - 1 else break end
+  end
+  return string.sub(s, 1, cut)
+end
+
+local function CleanStr(v, max)
+  if type(v) ~= "string" then return nil end
+  v = string.gsub(v, "%c", " ")
+  return CutUtf8(v, max)
+end
+
+local function CleanNum(v)
+  if type(v) == "number" and v == v and v > -1e10 and v < 1e10 then
+    return math.floor(v)
+  end
+end
+
+-- Пересобирает запись из белого списка полей. nil — запись некорректна.
+local function Sanitize(e)
+  if type(e) ~= "table" then return nil end
+  local id, t, k = CleanStr(e.id, 80), CleanNum(e.t), e.k
+  if not id or #id < 3 or not t or t <= 0 or not KINDS[k] then return nil end
+  local c = {
+    id = id, t = t, k = k, by = CleanStr(e.by, 40) or "?",
+    name = CleanStr(e.name, 40), main = CleanStr(e.main, 40),
+    amount = CleanNum(e.amount), after = CleanNum(e.after),
+    reason = CleanStr(e.reason, 120), item = CleanNum(e.item),
+    boss = CleanStr(e.boss, 60), ref = CleanStr(e.ref, 80),
+  }
+  if (k == "ep" or k == "gp") and (not c.name or not c.amount) then return nil end
+  if (k == "undo" or k == "redo") and not c.ref then return nil end
+  if k == "mass" or k == "decay" or k == "reset" then
+    if type(e.list) ~= "table" then return nil end
+    local list = {}
+    for i, it in ipairs(e.list) do
+      if i > MAX_LIST then break end
+      if type(it) == "table" then
+        local n = CleanStr(it.n, 40)
+        if n then
+          list[#list + 1] = {n = n, m = CleanStr(it.m, 40), a = CleanNum(it.a) or 0, e = CleanNum(it.e)}
+        end
+      end
+    end
+    if #list == 0 then return nil end
+    c.list = list
+  end
+  return c
+end
+
+-- ============================================================
+-- Создание записей
+-- ============================================================
+local function NewId(t, by)
+  local p = mod.db.profile
+  p.seq = (p.seq or 0) + 1
+  return string.format("%d-%s-%d", t, by, p.seq)
+end
+
+local function Broadcast(e)
+  mod:SendCommMessage(PREFIX, "E" .. Serializer:Serialize(e), "GUILD", nil, "BULK")
+end
+
+-- Добавляет запись в журнал и рассылает её гильдии.
+local function Commit(e)
+  e.t = e.t or time()
+  e.by = e.by or ME
+  e.id = e.id or NewId(e.t, e.by)
+  if Insert(e) then
+    Broadcast(e)
+    Notify()
+  end
+  return e
+end
+
+-- Одиночное начисление/списание. kind: "ep" или "gp".
+-- ВАЖНО: событие приходит сразу после записи офицерской заметки, а EP в
+-- кэше аддона обновляется только после её сохранения на сервере. Поэтому
+-- EPGP:GetEPGP здесь ещё возвращает значение ДО изменения, и «после» = до + amount.
+local function AddSingle(kind, name, reason, amount, meta)
+  local main = EPGP:GetMain(name)
+  if main == name then main = nil end
+  local e = {k = kind, name = name, main = main, amount = amount, reason = reason}
+  if kind == "ep" then
+    local ep = EPGP:GetEPGP(name)
+    if ep then e.after = ep + amount end
+  end
+  if type(meta) == "table" then
+    e.item = tonumber(meta.item)
+    e.boss = type(meta.boss) == "string" and meta.boss or nil
+  end
+  Commit(e)
+end
+
+local function KindOfMass(reason)
+  if reason == "Reset" then return "reset" end
+  if type(reason) == "string" and string.find(reason, "^Decay") then return "decay" end
+  return "mass"
+end
+
+-- Массовые события приходят подряд по одному игроку в одном кадре.
+-- Собираем их и через долю секунды записываем одной записью.
+function mod:FlushBatches()
+  batchTimer = nil
+  local pending = batches
+  batches = {}
+  for _, b in pairs(pending) do
+    local uniform = b.list[1].a
+    for _, it in ipairs(b.list) do
+      if it.a ~= uniform then uniform = nil break end
+    end
+    Commit({k = b.k, reason = b.reason, amount = uniform, list = b.list})
+  end
+end
+
+local function AddToBatch(name, reason, amount)
+  local b = batches[reason]
+  if not b then
+    b = {reason = reason, k = KindOfMass(reason), list = {}}
+    batches[reason] = b
+  end
+  local main = EPGP:GetMain(name)
+  if main == name then main = nil end
+  local ep = EPGP:GetEPGP(name)
+  b.list[#b.list + 1] = {n = name, m = main, a = amount, e = ep and (ep + amount) or nil}
+  if not batchTimer then
+    batchTimer = mod:ScheduleTimer("FlushBatches", 0.2)
+  end
+end
+
+local function OnEPAward(kind, event, name, reason, amount, mass, undo, meta)
+  if undo then return end   -- отмены пишет сам журнал (см. UndoLastAction)
+  if mass then
+    AddToBatch(name, reason, amount)
+  else
+    AddSingle("ep", name, reason, amount, meta)
+  end
+end
+
+local function OnGPAward(kind, event, name, reason, amount, mass, undo)
+  if undo then return end
+  AddSingle("gp", name, reason, amount)
+end
+
+local function OnBankedItem(kind, event, name, reason, amount, mass, undo)
+  if undo then return end
+  Commit({k = "bank", reason = reason})
+end
+
+-- ============================================================
+-- Показ записей
+-- ============================================================
+local function Fmt(n)
+  n = n or 0
+  if n >= 0 then return "|cff40ff40+" .. n .. "|r" end
+  return "|cffff6060" .. n .. "|r"
+end
+
+local function Short(s, max)
+  if #s <= max then return s end
+  return CutUtf8(s, max - 3) .. "…"
+end
+
+-- Название предмета/причины для показа: ссылка на предмет, если известен itemID.
+local function ReasonText(e)
+  if e.item then
+    local _, link = GetItemInfo(e.item)
+    if link then return link end
+  end
+  return SafeText(Short(e.reason or "", 60))
+end
+
+-- Участники записи: массив {имя, мейн}. Для отмены/повтора — участники исходной записи.
+local function Participants(e)
+  local s = Source(e)
+  local result = {}
+  if s.list then
+    for _, it in ipairs(s.list) do
+      result[#result + 1] = {it.n, it.m}
+    end
+  elseif s.name then
+    result[1] = {s.name, s.main}
+  end
+  return result
+end
+
+-- Строка «семьи» ника (мейн + твинки по текущим связкам), в нижнем регистре.
+local function FamilyHay(name, memo)
+  local h = memo[name]
+  if not h then
+    h = T.Lower(table.concat(EPGP:GetFamilyNames(name), "\1"))
+    memo[name] = h
+  end
+  return h
+end
+
+-- Для строки списка: участник, который подошёл под фильтр (чтобы показать «его» цифры).
+local function MatchedParticipant(e, memo)
+  if not filterTokens then return nil end
+  local s = Source(e)
+  if not s.list then return nil end
+  for _, it in ipairs(s.list) do
+    if T.HasAll(FamilyHay(it.n, memo), filterTokens) then
+      return it
+    end
+  end
+end
+
+local function Body(e, memo)
+  local k = e.k
+  if k == "ep" or k == "gp" then
+    local who = SafeText(e.name)
+    if e.main then who = who .. " |cff999999(" .. SafeText(e.main) .. ")|r" end
+    local s = string.format("%s  %s %s — %s", who, Fmt(e.amount), k == "gp" and "GP" or "EP", ReasonText(e))
+    if e.after then s = s .. " → |cffffffff" .. e.after .. "|r" end
+    return s
+  elseif k == "mass" then
+    local amount = e.amount and (Fmt(e.amount) .. " EP") or "EP (разные суммы)"
+    local s = string.format("Рейд  %s — %s  (%d игр.)", amount, ReasonText(e), #e.list)
+    local it = MatchedParticipant(e, memo)
+    if it then s = s .. "  ▸ " .. SafeText(it.n) .. (it.e and (" → " .. it.e) or "") end
+    return s
+  elseif k == "decay" then
+    local s = string.format("Затухание — %s  (%d игр.)", ReasonText(e), #e.list)
+    local it = MatchedParticipant(e, memo)
+    if it then s = s .. "  ▸ " .. SafeText(it.n) .. " " .. Fmt(it.a) .. (it.e and (" → " .. it.e) or "") end
+    return s
+  elseif k == "reset" then
+    local s = string.format("Сброс EP  (%d игр.)", #e.list)
+    local it = MatchedParticipant(e, memo)
+    if it then s = s .. "  ▸ " .. SafeText(it.n) .. " " .. Fmt(it.a) end
+    return s
+  elseif k == "bank" then
+    return "Банк/распыление — " .. ReasonText(e)
+  elseif k == "undo" or k == "redo" then
+    local label = (k == "undo") and "Отмена: " or "Повтор: "
+    local orig = Source(e)
+    if orig == e then return "|cffffd100" .. label .. "|r запись удалена" end
+    return "|cffffd100" .. label .. "|r" .. StripColors(Body(orig, memo))
+  end
+  return "?"
+end
+
+local function Render(e, memo)
+  local body = Body(e, memo)
+  if IsUndone(e.id) then
+    body = "|cff808080" .. StripColors(body) .. " (отменено)|r"
+  end
+  return string.format("%s  %s  |cff808080[%s]|r",
+                       date("%Y-%m-%d %H:%M", e.t), body, SafeText(e.by or "?"))
+end
+
+-- ============================================================
+-- Фильтр (поиск по журналу)
+-- ============================================================
+
+-- Нормализованный текст полей записи; кэшируется (кроме отмен/повторов:
+-- они зависят от исходной записи, которая может прийти позже).
+local function BaseHay(e)
+  local cached = baseHayCache[e]
+  if cached then return cached end
+  local s = Source(e)
+  local parts = {}
+  local function add(v)
+    if type(v) == "string" then parts[#parts + 1] = v end
+  end
+  add(e.by); add(e.reason); add(KIND_LABEL[e.k])
+  add(s.by); add(s.reason); add(s.boss); add(s.name); add(s.main); add(KIND_LABEL[s.k])
+  if s.list then
+    for _, it in ipairs(s.list) do
+      add(it.n); add(it.m)
+    end
+  end
+  local hay = T.Lower(table.concat(parts, "\1"))
+  if e.k ~= "undo" and e.k ~= "redo" then
+    baseHayCache[e] = hay
+  end
+  return hay
+end
+
+local function EntryMatches(e, tokens, memo)
+  local fam = {}
+  for _, p in ipairs(Participants(e)) do
+    fam[#fam + 1] = FamilyHay(p[1], memo)
+    if p[2] then fam[#fam + 1] = FamilyHay(p[2], memo) end
+  end
+  return T.HasAll(BaseHay(e) .. "\1" .. table.concat(fam, "\1"), tokens)
+end
+
+local function EnsureView()
+  if not viewDirty then return end
+  wipe(view)
+  local memo = {}
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    if not filterTokens or EntryMatches(e, filterTokens, memo) then
+      view[#view + 1] = e
+    end
+  end
+  viewDirty = false
+end
+
+function mod:ApplyFilter()
+  filterTimer = nil
+  Notify()
+end
+
+function mod:SetFilter(text)
+  local tokens = T.Tokens(text or "")
+  local key = T.Key(tokens)
+  if key == filterKey then return end
+  filterKey = key
+  filterTokens = (#tokens > 0) and tokens or nil
+  -- Окно может вызывать это на каждый символ: перерисовываем с небольшой задержкой.
+  if filterTimer then self:CancelTimer(filterTimer) end
+  filterTimer = self:ScheduleTimer("ApplyFilter", 0.15)
+end
+
+function mod:GetFilter()
+  return filterKey
 end
 
 function mod:GetNumRecords()
-  if self.db.profile.filter == "" then
-      return #self.db.profile.log
-  end
-  return #self.db.profile.filtred_logs
+  EnsureView()
+  return #view
 end
 
 function mod:GetLogRecord(i)
-  local logs = self.db.profile.filtred_logs
-  if self.db.profile.filter == "" then
-      logs = self.db.profile.log
+  EnsureView()
+  local e = view[i + 1]
+  if not e then return "" end
+  return Render(e, {})
+end
+
+-- ============================================================
+-- Отмена / повтор
+-- ============================================================
+
+-- Самая новая запись, которую можно отменить (ещё не отменённая).
+local function FindUndoable()
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    local k = e.k
+    if k ~= "undo" and k ~= "redo" and k ~= "reset" and not IsUndone(e.id) then
+      return e
+    end
   end
+end
 
-  local logsize = #logs
-  assert(i >= 0 and i < logsize, "Index " .. i .. " is out of bounds")
+-- Отмену можно «повторить», пока после неё не было новых действий.
+local function FindRedoable()
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    if e.k == "undo" then
+      if not redoOf[e.id] and byId[e.ref] then return e, byId[e.ref] end
+    elseif e.k ~= "redo" then
+      return nil
+    end
+  end
+end
 
-  return LogRecordToString(logs[logsize - i])
+-- Применяет изменение записи (sign = -1 — отменить, +1 — повторить).
+-- Возвращает сколько изменений прошло и сколько не удалось.
+local function ApplyEntry(e, sign)
+  local done, failed = 0, 0
+  local prefix = (sign < 0) and L["Undo"] or L["Redo"]
+  local function one(name, amount, reason, mass)
+    if amount == 0 then return end
+    local ok
+    if e.k == "gp" then
+      ok = EPGP:IncGPBy(name, prefix .. " " .. reason, amount, mass, true)
+    else
+      ok = EPGP:IncEPBy(name, prefix .. " " .. reason, amount, mass, true)
+    end
+    if ok then done = done + 1 else failed = failed + 1 end
+  end
+  if e.k == "ep" or e.k == "gp" then
+    one(e.name, sign * e.amount, e.reason or "", false)
+  elseif e.list then
+    for _, it in ipairs(e.list) do
+      one(it.n, sign * it.a, e.reason or "", true)
+    end
+  elseif e.k == "bank" then
+    done = 1   -- банк на EP не влияет: меняется только пометка в журнале
+  end
+  return done, failed
 end
 
 function mod:CanUndo()
   if not CanEditOfficerNote() or not GS:IsCurrentState() then
     return false
   end
-  return #self.db.profile.log ~= 0
-end
-function mod:GetLastActionForUndo()
-  local skip_count = 0
-
-  for i = #self.db.profile.log, 1, -1 do
-      local log = self.db.profile.log[i]
-      local is_undo = string.starts(log[4], L["Undo"])
-
-      if not is_undo and skip_count == 0 then
-          table.remove(self.db.profile.log,i)
-          return log
-      end
-
-      if is_undo then
-          skip_count = skip_count + 1
-      else
-          skip_count = skip_count - 1
-      end
-  end
-
-  return nil
+  return FindUndoable() ~= nil
 end
 
 function mod:UndoLastAction()
-  assert(#self.db.profile.log ~= 0)
-
-  local record = mod:GetLastActionForUndo()
-  table.insert(self.db.profile.redo, record)
-
-  local timestamp, kind, name, reason, amount, diff = unpack(record)
-
-  local ep, gp, main = EPGP:GetEPGP(name)
-
-  if kind == "EP" then
-    EPGP:IncEPBy(name, L["Undo"].." "..reason, -amount, false, true)
-  elseif kind == "GP" then
-    EPGP:IncGPBy(name, L["Undo"].." "..reason, -amount, false, true)
-  elseif kind == "BI" then
-    EPGP:BankItem(L["Undo"].." "..reason, true)
-  else
-    assert(false, "Unknown record in the log")
+  local e = FindUndoable()
+  if not e then return false end
+  local done, failed = ApplyEntry(e, -1)
+  if done == 0 then
+    EPGP:Print("Отмена не выполнена: изменения EP не прошли (прошлая запись заметки ещё не сохранена?). Повторите через несколько секунд.")
+    return false
   end
-
-  callbacks:Fire("LogChanged", #self.db.profile.log)
+  if failed > 0 then
+    EPGP:Print(string.format("Отмена выполнена частично: не прошло %d из %d.", failed, done + failed))
+  end
+  Commit({k = "undo", ref = e.id, reason = e.reason})
   return true
 end
 
@@ -187,33 +633,27 @@ function mod:CanRedo()
   if not CanEditOfficerNote() or not GS:IsCurrentState() then
     return false
   end
-
-  return #self.db.profile.redo ~= 0
+  return FindRedoable() ~= nil
 end
 
 function mod:RedoLastUndo()
-  assert(#self.db.profile.redo ~= 0)
-
-  local record = table.remove(self.db.profile.redo)
-  if type(record) ~= "table" then return end
-  local timestamp, kind, name, reason, amount, diff = unpack(record)
-
-  local ep, gp, main = EPGP:GetEPGP(name)
-  if kind == "EP" then
-      EPGP:IncEPBy(name, L["Redo"] .. " " .. reason, amount, false, true)
-      table.insert(self.db.profile.log, record)
-      EPGP_exists_logs[string.format(LOG_FORMAT, unpack(record))] = true
-  elseif kind == "GP" then
-      EPGP:IncGPBy(name, L["Redo"] .. " " .. reason, amount, false, true)
-      table.insert(self.db.profile.log, record)
-      EPGP_exists_logs[string.format(LOG_FORMAT, unpack(record))] = true
-  else
-      assert(false, "Unknown record in the log")
+  local u, orig = FindRedoable()
+  if not u then return false end
+  local done, failed = ApplyEntry(orig, 1)
+  if done == 0 then
+    EPGP:Print("Повтор не выполнен: изменения EP не прошли. Повторите через несколько секунд.")
+    return false
   end
-
-  callbacks:Fire("LogChanged", #self.db.profile.log)
+  if failed > 0 then
+    EPGP:Print(string.format("Повтор выполнен частично: не прошло %d из %d.", failed, done + failed))
+  end
+  Commit({k = "redo", ref = u.id, reason = orig.reason})
   return true
 end
+
+-- ============================================================
+-- Обслуживание
+-- ============================================================
 
 -- This is kept for historical reasons: see
 -- http://code.google.com/p/epgp/issues/detail?id=350.
@@ -223,46 +663,20 @@ function mod:Snapshot()
     t = {}
     self.db.profile.snapshot = t
   end
-  t.time = GetTimestamp()
+  t.time = time()
   GS:Snapshot(t)
 end
 
-local function swap(t, i, j)
-  t[i], t[j] = t[j], t[i]
-end
-
-local function reverse(t)
-  for i=1,math.floor(#t / 2) do
-    swap(t, i, #t - i + 1)
-  end
-end
-string.starts = string.starts or function(str, start)
-  return string.sub(str, 1, string.len(start)) == start
-end
-local timeReuse = 60 * 60 * 24 * 30
 function mod:TrimToOneMonth()
-  -- The log is sorted in reverse timestamp. We do not want to remove
-  -- one item at a time since this will result in O(n^2) time. So we
-  -- build it anew.
-  local new_log = {}
-  local last_timestamp = GetTimestamp() - timeReuse
-
-  -- Go through the log in reverse order and stop when we reach an
-  -- entry older than one month.
-  for i = #self.db.profile.log, 1, -1 do
-      local record = self.db.profile.log[i]
-      if record[1] < last_timestamp then
-          break
-      end
-      table.insert(new_log, record)
+  local cutoff = time() - TRIM_AGE
+  local kept = {}
+  for _, e in ipairs(entries) do
+    if e.t >= cutoff then kept[#kept + 1] = e end
   end
-
-  -- The new log is in reverse order now so reverse it.
-  reverse(new_log)
-
-  self.db.profile.log = new_log
-
-  callbacks:Fire("LogChanged", #self.db.profile.log)
+  wipe(entries)
+  for i, e in ipairs(kept) do entries[i] = e end
+  RebuildIndex()
+  Notify()
 end
 
 function mod:Export()
@@ -274,18 +688,15 @@ function mod:Export()
   d.min_ep = EPGP:GetMinEP()
   d.decay_p = EPGP:GetDecayPercent()
   d.extras_p = EPGP:GetExtrasPercent()
-  d.timestamp = GetTimestamp()
+  d.timestamp = time()
 
   d.roster = EPGP:ExportRoster()
 
+  -- Выдачи предметов (если EPBA передал itemID): {время, ник, itemID, потрачено EP, EP после}
   d.loot = {}
-  for i, record in ipairs(self.db.profile.log) do
-    local timestamp, kind, name, reason, amount, diff = unpack(record)
-    if kind == "GP" or kind == "BI" then
-      local id = tonumber(reason:match("item:(%d+)"))
-      if id then
-        table.insert(d.loot, {timestamp, name, id, amount, diff})
-      end
+  for _, e in ipairs(entries) do
+    if e.k == "ep" and e.item and e.amount and e.amount < 0 and not IsUndone(e.id) then
+      table.insert(d.loot, {e.t, e.name, e.item, -e.amount, e.after or 0})
     end
   end
 
@@ -349,208 +760,143 @@ function mod:Import(jsonStr)
   EPGP:SetGlobalConfiguration(d.decay_p, d.extras_p, d.base_gp, d.min_ep)
   EPGP:ImportRoster(d.roster, d.base_gp)
 
-  -- Trim the log if necessary.
-  local timestamp = d.timestamp
-  while true do
-    local records = #self.db.profile.log
-    if records == 0 then
-      break
+  -- Записи новее снимка уже не соответствуют восстановленному состоянию.
+  local kept = {}
+  for _, e in ipairs(entries) do
+    if e.t <= d.timestamp then kept[#kept + 1] = e end
+  end
+  wipe(entries)
+  for i, e in ipairs(kept) do entries[i] = e end
+  RebuildIndex()
+  Notify()
+end
+
+-- ============================================================
+-- Синхронизация между клиентами
+-- ============================================================
+--
+-- Сообщения (префикс EPGPJ, первый символ — тип):
+--   E<запись>   новая запись, рассылается в GUILD сразу при создании
+--   Q<время>    «пришлите всё новее <время>» (GUILD, при входе в игру)
+--   A<ник>      «я уже отвечаю <ник>» (GUILD): остальные отменяют свой ответ
+--   R<запись>   запись из ответа (WHISPER запросившему)
+--   D<число>    ответ закончен (WHISPER)
+--
+-- Окно запроса начинается раньше последней записи на SYNC_OVERLAP: запись,
+-- пропущенную, пока клиент был офлайн, а затем «перекрытую» более поздней
+-- записью от другого офицера, всё равно получится догрузить. Дубли
+-- отбрасываются по id.
+
+local function InGuildMember(sender)
+  return sender and GS:GetRank(sender) ~= nil
+end
+
+function mod:SendEntriesTo(sender, since)
+  local list = {}
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    if e.t <= since or #list >= SYNC_MAX then break end
+    table.insert(list, 1, e)
+  end
+  if #list > 0 then
+    -- Сообщаем остальным, что запрос обслуживается (чтобы не отвечали все сразу).
+    self:SendCommMessage(PREFIX, "A" .. sender, "GUILD", nil, "ALERT")
+  end
+  for _, e in ipairs(list) do
+    self:SendCommMessage(PREFIX, "R" .. Serializer:Serialize(e), "WHISPER", sender, "BULK")
+  end
+  self:SendCommMessage(PREFIX, "D" .. #list, "WHISPER", sender, "BULK")
+end
+
+function mod:RequestSync()
+  if not IsInGuild() then return end
+  local now = time()
+  local since = now - SYNC_FIRST
+  if #entries > 0 then
+    since = math.min(entries[#entries].t, now - SYNC_OVERLAP)
+  end
+  self:SendCommMessage(PREFIX, "Q" .. tostring(since), "GUILD", nil, "BULK")
+end
+
+local function AcceptEntry(raw)
+  local ok, obj = Serializer:Deserialize(raw)
+  if not ok then return nil end
+  return Sanitize(obj)
+end
+
+function mod:OnComm(prefix, msg, distribution, sender)
+  if sender == ME or type(msg) ~= "string" or #msg < 1 or #msg > MAX_MSG then return end
+  local kind, body = string.sub(msg, 1, 1), string.sub(msg, 2)
+
+  if kind == "E" then
+    if distribution ~= "GUILD" or not InGuildMember(sender) then return end
+    local e = AcceptEntry(body)
+    -- Живые записи принимаем только от их автора.
+    if e and e.by == sender and Insert(e) then
+      NotifyLater()
     end
 
-    if self.db.profile.log[records][1] > timestamp then
-      table.remove(self.db.profile.log)
-    else
-      break
+  elseif kind == "Q" then
+    if distribution ~= "GUILD" or not InGuildMember(sender) then return end
+    if pendingReply[sender] then return end
+    local since = tonumber(body) or 0
+    -- Офицеры отвечают быстрее остальных; случайная добавка разводит ответы по времени.
+    local delay = (CanEditOfficerNote() and 0.5 or 6) + math.random() * 4
+    pendingReply[sender] = self:ScheduleTimer(function()
+      pendingReply[sender] = nil
+      mod:SendEntriesTo(sender, since)
+    end, delay)
+
+  elseif kind == "A" then
+    if distribution ~= "GUILD" then return end
+    local t = pendingReply[body]
+    if t then
+      self:CancelTimer(t)
+      pendingReply[body] = nil
+    end
+
+  elseif kind == "R" then
+    if distribution ~= "WHISPER" or not InGuildMember(sender) then return end
+    local e = AcceptEntry(body)
+    if e and Insert(e) then
+      NotifyLater()
     end
   end
-  -- Add the redos back to the log if necessary.
-  while #self.db.profile.redo ~= 0 do
-    local record = table.remove(self.db.profile.redo)
-    if record[1] < timestamp then
-      table.insert(self.db.profile.log, record)
-      EPGP_exists_logs[string.format(LOG_FORMAT, unpack(record))] = true
-    end
-  end
-
-  callbacks:Fire("LogChanged", #self.db.profile.log)
+  -- "D" (конец ответа) отдельной обработки не требует.
 end
 
-mod.dbDefaults = {
-  profile = {
-    enabled = true,
-    log = {},
-    redo = {},
-  }
-}
-
-local sync_logs = {}
-local sync_players_in_progress = {}
-local self_player_name = UnitName("player")
-
-function mod:EPGP_SYNC_REQUEST(tag, msg, channel, sender)
-    if channel ~= "GUILD" then
-        return
-    end
-
-    if sender == self_player_name then
-        return
-    end
-
-    local from_timestamp = tonumber(msg)
-    local logs = self.db.profile.log
-    local logs_for_sync = {}
-
-    for i = #logs, 1, -1 do
-        local log = logs[i]
-
-        if log[1] > from_timestamp then
-            table.insert(logs_for_sync, 1, log)
-        end
-    end
-
-    log("Получили запрос на синхронизацию логов от " .. sender .. ". Отправляем", #logs_for_sync, "логов")
-
-    for _, log in ipairs(logs_for_sync) do
-      -- print(string.format(LOG_FORMAT, unpack(log)))
-        mod:SendCommMessage("EPGP_SYNC_LOG", string.format(LOG_FORMAT, unpack(log)), "WHISPER", sender)
-    end
-
-    mod:SendCommMessage("EPGP_SYNC_LOG", "END:" .. tostring(#logs_for_sync), "WHISPER", sender)
-end
-
-function mod:EPGP_SYNC_LOG(tag, msg, channel, sender)
-    if channel ~= "WHISPER" then
-        return
-    end
-
-    if sender == self_player_name then
-        return
-    end
-
-    if not GS:GetRank(sender) then
-        log(sender, "не находится в гильдии, но предлагает синхронизовать его логи!? wtf")
-        return
-    end
-
-    if string.starts(msg, "END") then
-        return self:EPGP_SYNC_RESPONSE(tag, msg, channel, sender)
-    end
-
-    if EPGP_exists_logs[msg] then
-        return
-    end
-
-    local members_with_logs = sync_logs[msg] or {}
-    local member_exists = false
-    for _, member in pairs(members_with_logs) do
-        if member == sender then
-            member_exists = true
-        end
-    end
-    if not member_exists then
-        table.insert(members_with_logs, sender)
-    end
-    sync_logs[msg] = members_with_logs
-
-    if #members_with_logs == 1 then
-        local timestamp, kind, name, reason, amount, diff, who = deformat(msg, LOG_FORMAT)
-        diff = diff or "0"
-        who = who or UNKNOWN
-        -- if not timestamp then
-        --     timestamp, kind, name, reason, amount = deformat(msg, LOG_FORMAT)
-        --     diff = "Unknown"
-        -- end
-
-        if timestamp then
-            local entry = { tonumber(timestamp), kind, name, reason, tonumber(amount), diff, who}
-            table.insert(mod.db.profile.log, entry)
-            EPGP_exists_logs[msg] = true
-
-            if CheckFilter(entry, mod.db.profile.filter) then
-                table.insert(mod.db.profile.filtred_logs, entry)
-            end
-            callbacks:Fire("LogChanged", #self.db.profile.log)
-        end
-    end
-
-    if #members_with_logs >= 2 then
-        return
-    end
-
-    sync_players_in_progress[sender] = GetTime()
-end
-
-function mod:EPGP_SYNC_RESPONSE(tag, msg, channel, sender)
-    if channel ~= "WHISPER" then
-        return
-    end
-
-    if sender == self_player_name then
-        return
-    end
-
-    if not GS:GetRank(sender) then
-        log(sender, "не находится в гильдии, но предлагает синхронизовать его логи!? wtf")
-        return
-    end
-
-    local splitted = { string.split(':', msg) }
-    local msg = splitted[2]
-    log("Логи от " .. sender .. " прошли синхронизацию успешно, Синхронизированно:", msg)
-
-    local cur_time = GetTime()
-    sync_players_in_progress[sender] = nil
-    for name, time in pairs(sync_players_in_progress) do
-        if cur_time - time < 10 then
-            return
-        end
-    end
-
-    table.sort(self.db.profile.log, function (a, b)
-        return a[1] < b[1]
-    end)
-
-    log("Синхранизация логов завершена")
-end
-local calcLatestTime = 60 * 60 * 24 * 7
+-- ============================================================
+-- Запуск
+-- ============================================================
 function mod:OnEnable()
-  EPGP.RegisterCallback(mod, "EPAward", AppendToLog, "EP")
-  EPGP.RegisterCallback(mod, "GPAward", AppendToLog, "GP")
-  EPGP.RegisterCallback(mod, "BankedItem", AppendToLog, "BI")
-  mod:RegisterComm("EPGP", "LogSync")
-  mod:RegisterComm("EPGP_SYNC_REQUEST", "EPGP_SYNC_REQUEST")
-  mod:RegisterComm("EPGP_SYNC_LOG", "EPGP_SYNC_LOG")
+  EPGP.RegisterCallback(mod, "EPAward", OnEPAward, "EP")
+  EPGP.RegisterCallback(mod, "GPAward", OnGPAward, "GP")
+  EPGP.RegisterCallback(mod, "BankedItem", OnBankedItem, "BI")
+  mod:RegisterComm(PREFIX, "OnComm")
 
-  -- Upgrade the logs from older dbs
-  if EPGP.db.profile.log then
-    self.db.profile.log = EPGP.db.profile.log
-    EPGP.db.profile.log = nil
-  end
-  if EPGP.db.profile.redo then
-    self.db.profile.redo = EPGP.db.profile.redo
-    EPGP.db.profile.redo = nil
-  end
-  self.db.profile.filter = ""
-  self.db.profile.filtred_logs = {}
+  local profile = self.db.profile
+  -- Копия отфильтрованного журнала из старой версии занимала место в SavedVariables.
+  profile.filtred_logs = nil
+  entries = profile.entries
+  ME = UnitName("player")
 
-  table.sort(self.db.profile.log, function (a, b)
-      return a[1] < b[1]
-  end)
-
-  local latest_time = GetTimestamp() - calcLatestTime
-  local logs = self.db.profile.log
-  if logs and #logs > 0 then
-      local latest_log = logs[#logs]
-      latest_time = latest_log[1]
+  -- Защита от повреждённых данных в SavedVariables.
+  for i = #entries, 1, -1 do
+    local e = entries[i]
+    if type(e) ~= "table" or type(e.id) ~= "string" or type(e.t) ~= "number" or not KINDS[e.k] then
+      table.remove(entries, i)
+    end
   end
-  mod:SendCommMessage("EPGP_SYNC_REQUEST", tostring(latest_time), "GUILD", "BULK")
-  log("Запросили логи начиная с", tostring(latest_time))
-
-  for _, log in pairs(logs) do
-      -- log[6] = log[6] or "Unknown"
-      -- log[8] = log[8] or "Unknown"
-      EPGP_exists_logs[string.format(LOG_FORMAT, unpack(log))] = true
+  table.sort(entries, Before)
+  if #entries > MAX_ENTRIES then
+    local excess = #entries - MAX_ENTRIES
+    for _ = 1, excess do table.remove(entries, 1) end
   end
+  RebuildIndex()
+
+  -- Недостающее просим не сразу: к этому моменту должен загрузиться список гильдии.
+  self:ScheduleTimer("RequestSync", SYNC_DELAY)
+
   -- This is kept for historical reasons. See:
   -- http://code.google.com/p/epgp/issues/detail?id=350.
   EPGP.db.RegisterCallback(self, "OnDatabaseShutdown", "Snapshot")

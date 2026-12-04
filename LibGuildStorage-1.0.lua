@@ -7,7 +7,11 @@
 -- GetNote(name): Returns the officer note of member 'name'
 --
 -- SetNote(name, note): Sets the officer note of member 'name' to
--- 'note'
+-- 'note'. Returns <current note>, <accepted>. <accepted> is false when the
+-- change was NOT queued: the member is unknown, or the previous change to
+-- the same note has not been flushed to the server yet. Callers must not
+-- assume the change happened in that case (the lib only printed a chat
+-- warning, while callers went on as if the change had been made).
 --
 -- GetClass(name): Returns the class of member 'name'
 --
@@ -38,7 +42,7 @@
 -- changed.
 --
 local MAJOR_VERSION = "LibGuildStorage-1.0"
-local MINOR_VERSION = tonumber(("$Revision: 1306 $"):match("%d+")) or 0
+local MINOR_VERSION = tonumber(("$Revision: 1307 $"):match("%d+")) or 0
 
 local lib, oldMinor = LibStub:NewLibrary(MAJOR_VERSION, MINOR_VERSION)
 if not lib then return end
@@ -106,12 +110,14 @@ function lib:SetNote(name, note)
                     tostring(e.note),
                     tostring(pending_note[name]),
                     tostring(note)))
+      return e.note, false
     else
       pending_note[name] = note
       SetState("FLUSHING")
     end
-    return e.note
+    return e.note, true
   end
+  return nil, false
 end
 
 function lib:GetClass(name)

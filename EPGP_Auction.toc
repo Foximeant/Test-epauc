@@ -36,6 +36,8 @@ LibLootNotify-1.0.lua
 
 localization\localization.xml
 
+textutil.lua
+
 epgp.lua
 epgp_options.lua
 epgp_recurring.lua

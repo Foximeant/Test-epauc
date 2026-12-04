@@ -182,6 +182,14 @@ local db
 local standings = {}
 local selected = {}
 selected._count = 0  -- This is safe since _ is not allowed in names
+-- Поиск по нику в ростере (см. EPGP:SetSearch). search_tokens == nil, когда
+-- поиск выключен.
+local search_tokens, search_key = nil, ""
+-- Список строк, который показывает окно ростера при активном поиске. Это
+-- ОТДЕЛЬНЫЙ список: standings (по нему считаются массовые начисления,
+-- GetNumMembersInAwardList и т.п.) поиском не фильтруется, иначе массовое
+-- начисление вне рейда ушло бы только найденным игрокам.
+local visible = {}
 
 local function DecodeNote(note)
   if note then
@@ -230,8 +238,11 @@ local function AddEPGP(name, ep, gp)
     gp = -total_gp
   end
   -- print(total_ep + ep)
-  GS:SetNote(name, EncodeNote(total_ep + ep, total_gp + gp + global_config.base_gp))
-  return ep, gp
+  local _, accepted = GS:SetNote(
+    name, EncodeNote(total_ep + ep, total_gp + gp + global_config.base_gp))
+  -- accepted == false: the note was NOT changed (the previous change to this
+  -- member has not been flushed yet). The caller must not log/announce it.
+  return ep, gp, accepted
 end
 
 -- A wrapper function to handle sort logic for selected
@@ -297,6 +308,7 @@ end
 
 local function DestroyStandings()
   wipe(standings)
+  wipe(visible)
   callbacks:Fire("StandingsChanged")
 end
 
@@ -327,6 +339,25 @@ local function RefreshStandings(order, showEveryone)
 
   -- Sort
   table.sort(standings, comparators[order])
+end
+
+-- Строит список для окна при активном поиске: все мейны гильдии плюс твинки,
+-- которые сейчас в рейде или выбраны (как при галочке «Все»), отфильтрованные
+-- по запросу. Сортировка — та же, что у standings.
+local function RefreshVisible(order)
+  for n in pairs(ep_data) do
+    if EPGP:NameMatches(n, search_tokens) then
+      visible[#visible + 1] = n
+    end
+  end
+  if UnitInRaid("player") then
+    for n in pairs(main_data) do
+      if (UnitInRaid(n) or selected[n]) and EPGP:NameMatches(n, search_tokens) then
+        visible[#visible + 1] = n
+      end
+    end
+  end
+  table.sort(visible, comparators[order])
 end
 
 -- Parse options. Options are inside GuildInfo and are inside a -EPGP-
@@ -551,6 +582,95 @@ function EPGP:GetMember(i)
   return standings[i]
 end
 
+-- Для окна ростера: то же, что GetNumMembers/GetMember, но с учётом поиска.
+-- Без активного поиска возвращают ровно то же, что GetNumMembers/GetMember.
+function EPGP:GetNumVisibleMembers()
+  if not search_tokens then
+    return self:GetNumMembers()
+  end
+  if #visible == 0 then
+    RefreshVisible(db.profile.sort_order)
+  end
+  return #visible
+end
+
+function EPGP:GetVisibleMember(i)
+  if not search_tokens then
+    return self:GetMember(i)
+  end
+  if #visible == 0 then
+    RefreshVisible(db.profile.sort_order)
+  end
+  return visible[i]
+end
+
+-- GetFamilyNames(name): список имён «семьи» игрока: сначала мейн, потом все
+-- его твинки. Работает и для мейна, и для твинка. Если игрок неизвестен
+-- аддону, возвращает {name}. Связки берутся из текущих офицерских заметок,
+-- поэтому после смены мейна результат тоже меняется.
+function EPGP:GetFamilyNames(name)
+  local main = main_data[name] or name
+  local family = {main}
+  local alts = alt_data[main]
+  if alts then
+    for _, alt in ipairs(alts) do
+      family[#family + 1] = alt
+    end
+  end
+  if main ~= name then
+    -- твинк, который по какой-то причине не числится у мейна: не теряем его
+    local found = false
+    for _, n in ipairs(family) do
+      if n == name then found = true break end
+    end
+    if not found then family[#family + 1] = name end
+  end
+  return family
+end
+
+-- NameMatches(name, tokens): true, если КАЖДОЕ слово запроса (tokens — результат
+-- EPGP_Text.Tokens) встречается в имени игрока, его мейна или любого из
+-- его твинков. Так запрос «вася» находит и мейна Вася, и его твинка Петя
+-- (если Петя записан твинком Васи), и наоборот.
+function EPGP:NameMatches(name, tokens)
+  if not tokens or #tokens == 0 then return true end
+  local family = self:GetFamilyNames(name)
+  local hay = EPGP_Text.Lower(table.concat(family, "\1"))
+  return EPGP_Text.HasAll(hay, tokens)
+end
+
+-- SetSearch(text): включает фильтр ростера по нику (пустая строка — выключает).
+-- Фильтр понимает регистр кириллицы, не трактует ввод как pattern и ищет по
+-- всей «семье» (мейн + твинки). Список обновляется через StandingsChanged.
+function EPGP:SetSearch(text)
+  local tokens = EPGP_Text.Tokens(text or "")
+  local key = EPGP_Text.Key(tokens)
+  if key == search_key then return end
+  search_key = key
+  search_tokens = (#tokens > 0) and tokens or nil
+  DestroyStandings()
+end
+
+function EPGP:GetSearch()
+  return search_key
+end
+
+-- GetSearchHint(name): если запись в списке найдена не по собственному имени,
+-- а по мейну/твинку, возвращает имя того, по кому нашлось (для подписи в
+-- списке). nil — поиск выключен или совпало само имя.
+function EPGP:GetSearchHint(name)
+  if not search_tokens then return nil end
+  if EPGP_Text.HasAll(EPGP_Text.Lower(name), search_tokens) then
+    return nil
+  end
+  for _, n in ipairs(self:GetFamilyNames(name)) do
+    if n ~= name and EPGP_Text.HasAll(EPGP_Text.Lower(n), search_tokens) then
+      return n
+    end
+  end
+  return nil
+end
+
 function EPGP:GetNumAlts(name)
   local alts = alt_data[name]
   if not alts then
@@ -664,7 +784,13 @@ function EPGP:DecayEPGP()
     assert(main == nil, "Corrupt alt data!")
     local decay_ep = math.ceil(ep * decay)
     local decay_gp = math.ceil(gp * decay)
-    decay_ep, decay_gp = AddEPGP(name, -decay_ep, -decay_gp)
+    local decay_accepted
+    decay_ep, decay_gp, decay_accepted = AddEPGP(name, -decay_ep, -decay_gp)
+    if decay_accepted == false then
+      -- note not changed (see AddEPGP): do not log a decay that did not happen
+      decay_ep, decay_gp = 0, 0
+      self:Print(string.format("Затухание для %s пропущено: прошлое изменение ещё не записано.", tostring(name)))
+    end
     if decay_ep ~= 0 then
       callbacks:Fire("EPAward", name, reason, decay_ep, true)
     end
@@ -710,7 +836,16 @@ function EPGP:CanIncEPBy(reason, amount)
   return true
 end
 
-function EPGP:IncEPBy(name, reason, amount, mass, undo)
+-- IncEPBy(name, reason, amount, mass, undo, meta)
+--
+-- meta (необязательно) — таблица с пояснением для журнала, например
+-- {item = <itemID>, boss = "Имя босса"}. Сюда её передаёт EPBA при списании
+-- ставки за предмет; без неё журнал просто хранит причину текстом.
+--
+-- Возвращает имя мейна, на которого записан EP, либо nil, если изменение НЕ
+-- выполнено (игрок неизвестен или прошлое изменение его заметки ещё не
+-- записано на сервер). При nil в журнал ничего не попадает.
+function EPGP:IncEPBy(name, reason, amount, mass, undo, meta)
   -- When we do mass EP or decay we know what we are doing even though
   -- CanIncEPBy returns false
   assert(EPGP:CanIncEPBy(reason, amount) or mass or undo)
@@ -722,11 +857,17 @@ function EPGP:IncEPBy(name, reason, amount, mass, undo)
     self:Print(L["Ignoring EP change for unknown member %s"]:format(name))
     return
   end
-  amount = AddEPGP(main or name, amount, 0)
-  if amount then
-    callbacks:Fire("EPAward", name, reason, amount, mass, undo)
+  local applied, _, accepted = AddEPGP(main or name, amount, 0)
+  if accepted == false then
+    self:Print(string.format(
+      "EP для %s не изменён: предыдущее изменение ещё не записано на сервер. Повторите через несколько секунд.",
+      tostring(main or name)))
+    return
   end
-  db.profile.last_awards[reason] = amount
+  if applied then
+    callbacks:Fire("EPAward", name, reason, applied, mass, undo, meta)
+  end
+  db.profile.last_awards[reason] = applied
   return main or name
 end
 
@@ -829,11 +970,13 @@ function EPGP:IncMassEPBy(reason, amount)
       local ep, gp, main = EPGP:GetEPGP(name)
       local main = main or name
       if ep and not awarded[main] and not extras_awarded[main] then
+        -- IncEPBy returns nil when the change was not applied.
         if EPGP:IsMemberInExtrasList(name) then
-          extras_awarded[EPGP:IncEPBy(name, extras_reason,
-                                      extras_amount, true)] = true
+          local got = EPGP:IncEPBy(name, extras_reason, extras_amount, true)
+          if got then extras_awarded[got] = true end
         else
-          awarded[EPGP:IncEPBy(name, reason, amount, true)] = true
+          local got = EPGP:IncEPBy(name, reason, amount, true)
+          if got then awarded[got] = true end
         end
       end
     end

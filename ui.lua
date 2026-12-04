@@ -365,6 +365,11 @@ local function CreateEPGPLogFrame()
   search_input:SetScript("OnEnterPressed", OnEnterPressed);
   search_input:SetScript("OnEscapePressed", OnEscapePressed);
   search_input:SetAutoFocus(false);
+  -- Живой поиск: список обновляется по мере ввода (модуль log сам делает
+  -- короткую задержку, чтобы не перестраивать список на каждый символ).
+  search_input:SetScript("OnTextChanged", function(this)
+    EPGP:GetModule("log"):SetFilter(this:GetText())
+  end)
 
   local search_button = CreateFrame("Button", nil, f, "UIPanelButtonTemplate")
   search_button:SetNormalFontObject("GameFontNormalSmall")
@@ -1422,6 +1427,34 @@ local function CreateEPGPFrameStandings()
   f:SetScript("OnEvent", HideWhileNotInRaid)
   f:SetScript("OnShow", HideWhileNotInRaid)
 
+  -- Поиск по нику в ростере. Ищет без учёта регистра (кириллица тоже) и
+  -- по всей «семье»: мейн находится по любому из своих твинков и наоборот.
+  local rosterSearch = CreateFrame("EditBox", "EPGPRosterSearchEditBox", EPGPFrame, "InputBoxTemplate")
+  rosterSearch:SetPoint("TOPLEFT", EPGPFrame, "TOPLEFT", 78, -42)
+  rosterSearch:SetWidth(170)
+  rosterSearch:SetHeight(20)
+  rosterSearch:SetAutoFocus(false)
+  rosterSearch:SetMaxLetters(40)
+  local rosterHint = rosterSearch:CreateFontString(nil, "ARTWORK", "GameFontDisableSmall")
+  rosterHint:SetPoint("LEFT", rosterSearch, "LEFT", 2, 0)
+  rosterHint:SetText("Поиск по нику…")
+  local function UpdateRosterHint(self)
+    if self:GetText() == "" and not self:HasFocus() then rosterHint:Show() else rosterHint:Hide() end
+  end
+  rosterSearch:SetScript("OnTextChanged", function(self)
+    EPGP:SetSearch(self:GetText())
+    UpdateRosterHint(self)
+  end)
+  rosterSearch:SetScript("OnEditFocusGained", function(self) rosterHint:Hide() end)
+  rosterSearch:SetScript("OnEditFocusLost", UpdateRosterHint)
+  rosterSearch:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  rosterSearch:SetScript("OnEscapePressed", function(self)
+    self:SetText("")
+    self:ClearFocus()
+  end)
+  -- Окно закрыли — сбрасываем поиск, чтобы в следующий раз список был полным.
+  EPGPFrame:HookScript("OnHide", function() rosterSearch:SetText("") end)
+
   -- Make the log frame
   CreateEPGPLogFrame()
 
@@ -1666,16 +1699,22 @@ local function CreateEPGPFrameStandings()
     if not rowFrame.needUpdate then return end
 
     local offset = FauxScrollFrame_GetOffset(EPGPScrollFrame)
-    local numMembers = EPGP:GetNumMembers()
+    local numMembers = EPGP:GetNumVisibleMembers()
     local numDisplayedMembers = math.min(#rowFrame.rows, numMembers - offset)
     local minEP = EPGP:GetMinEP()
     for i=1,#rowFrame.rows do
       local row = rowFrame.rows[i]
       local j = i + offset
       if j <= numMembers then
-        row.name = EPGP:GetMember(j)
+        row.name = EPGP:GetVisibleMember(j)
         -- print(row.name)
-        row.cells[1]:SetText(row.name)
+        -- При поиске: если нашли по мейну/твинку, показываем, по кому нашли.
+        local hint = EPGP:GetSearchHint(row.name)
+        if hint then
+          row.cells[1]:SetText(row.name .. " |cff999999(" .. hint .. ")|r")
+        else
+          row.cells[1]:SetText(row.name)
+        end
         local c = RAID_CLASS_COLORS[EPGP:GetClass(row.name)]
         row.cells[1]:SetTextColor(c.r, c.g, c.b)
         local ep, gp = EPGP:GetEPGP(row.name)
